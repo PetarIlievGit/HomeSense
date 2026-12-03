@@ -5,13 +5,14 @@
 
 const String TOPIC = NTFY_TOPIC;
 const String NTFY_JSON_URL = "http://ntfy.sh/";
-const String COMMAND_URL = String("http://ntfy.sh/") + NTFY_TOPIC + "-komandi";
-const String COMMAND_PHONE_URL = String("https://ntfy.sh/") + NTFY_TOPIC + "-komandi";
-const String COMMAND_PATH = String("/") + NTFY_TOPIC + "-komandi/json?since=";
-const String MODE_URL = String("http://ntfy.sh/") + NTFY_TOPIC + "-rezim";
-const String DOORBELL_URL = String("http://ntfy.sh/") + NTFY_TOPIC + "-zvonce";
+const char* COMMAND_URL = "http://ntfy.sh/" NTFY_TOPIC "-komandi";
+const char* COMMAND_PHONE_URL = "https://ntfy.sh/" NTFY_TOPIC "-komandi";
+const char* COMMAND_PATH = "/" NTFY_TOPIC "-komandi/json?since=";
+const char* MODE_URL = "http://ntfy.sh/" NTFY_TOPIC "-rezim";
+const char* DOORBELL_URL = "http://ntfy.sh/" NTFY_TOPIC "-zvonce";
 const unsigned long SYNC_MS = 10000;
 const unsigned long RECONNECT_MS = 3000;
+const unsigned long GUEST_VALID_MS = 3600000;
 
 SoftwareSerial mega(D7, D6);
 WiFiClient cmdClient;
@@ -23,7 +24,11 @@ unsigned long lastSync = 0;
 bool away = false;
 float lastTemp = NAN;
 float lastHum = NAN;
+int lastGas = -1;
+bool gasDanger = false;
 String guestPin = "";
+unsigned long guestCreated = 0;
+bool guestEntered = false;
 
 String jsonEscape(const String& text) {
   String out;
@@ -43,13 +48,13 @@ String actionJson(const char* label, const char* body) {
 }
 
 String defaultActions() {
-  return String("[") + actionJson("Статус", "status") + "," +
-         actionJson("Отсутен", "otsuten") + "," + actionJson("Дома", "doma") + "]";
+  String mode = away ? actionJson("Дома", "doma") : actionJson("Отсутен", "otsuten");
+  return String("[") + actionJson("Статус", "status") + "," + mode + "," +
+         actionJson("Шифра за гостин", "gost") + "]";
 }
 
 String statusActions() {
-  return String("[") + actionJson("Шифра за гостин", "gost") + "," +
-         actionJson("Отсутен", "otsuten") + "," + actionJson("Дома", "doma") + "]";
+  return defaultActions();
 }
 
 String modeName() {
@@ -79,7 +84,7 @@ void sendNotification(const String& message, int priority) {
   sendNotification(message, priority, defaultActions());
 }
 
-void publishTo(const String& url, const String& body) {
+void publishTo(const char* url, const String& body) {
   WiFiClient client;
   HTTPClient http;
   http.setTimeout(8000);
@@ -112,7 +117,7 @@ String doorbellStatus() {
   WiFiClient client;
   HTTPClient http;
   http.setTimeout(6000);
-  http.begin(client, DOORBELL_URL + "/json?poll=1&since=150s");
+  http.begin(client, String(DOORBELL_URL) + "/json?poll=1&since=150s");
   if (http.GET() == 200) {
     String body = http.getString();
     int pos = 0;
@@ -138,9 +143,18 @@ void sendStatus() {
     message += String("Влажност: ") + String(lastHum, 0) + " %\n";
   }
   message += String("Режим: ") + modeName() + "\n";
+  if (lastGas < 0) {
+    message += "Гас: уште не е измерен\n";
+  } else {
+    message += String("Гас: ") + lastGas + (gasDanger ? " (опасно!)" : " (нормално)") + "\n";
+  }
   message += String("Ѕвонче: ") + doorbellStatus();
   if (guestPin.length() > 0) {
     message += String("\nШифра за гостин: ") + guestPin;
+    if (!guestEntered) {
+      unsigned long left = (GUEST_VALID_MS - (millis() - guestCreated)) / 60000 + 1;
+      message += String(" (важи уште ") + left + " мин)";
+    }
   }
   sendNotification(message, 3, statusActions());
 }
@@ -176,6 +190,8 @@ void applyCommand(String command, bool announce) {
     } else {
       guestPin = String(1000 + ESP.random() % 9000);
     }
+    guestCreated = millis();
+    guestEntered = false;
     sendGuestSync();
     sendNotification(String("Шифра за гостин: ") + guestPin +
                      "\nВлез: " + guestPin + " + D" +
@@ -207,7 +223,7 @@ void loadLastMode() {
   WiFiClient client;
   HTTPClient http;
   http.setTimeout(8000);
-  http.begin(client, MODE_URL + "/json?poll=1&since=latest");
+  http.begin(client, String(MODE_URL) + "/json?poll=1&since=latest");
   String command = "";
   if (http.GET() == 200) {
     String body = http.getString();
@@ -257,7 +273,7 @@ void readCommands() {
 void handleMegaLine(const String& line) {
   if (line == "MOTION") {
     if (away) {
-      sendNotification("Движење во домот!\nРежимот е Отсутен.", 4);
+      sendNotification("Движење во домот!\nНикој не внесе шифра за 15 секунди.", 4);
     } else {
       Serial.println("Dvizenje, no si doma, ne prakam");
     }
@@ -268,6 +284,7 @@ void handleMegaLine(const String& line) {
     applyCommand("doma", true);
     publishTo(COMMAND_URL, "doma");
   } else if (line == "GUEST_HOME") {
+    guestEntered = true;
     applyCommand("doma", false);
     publishTo(COMMAND_URL, "doma");
     sendNotification("Гостинот влезе\nАлармот е исклучен.", 4);
@@ -277,7 +294,13 @@ void handleMegaLine(const String& line) {
     guestPin = "";
     sendNotification("Гостинот излезе\nАлармот е вклучен.\nШифрата за гостин е избришана.", 3);
   } else if (line == "BADCODE") {
-    sendNotification("Погрешна шифра 3 пати на тастатурата!", 4);
+    if (away) {
+      sendNotification("Погрешна шифра 3 пати на тастатурата!\nАлармот е вклучен.", 5);
+    } else {
+      sendNotification("Погрешна шифра 3 пати на тастатурата!", 4);
+    }
+  } else if (line == "SILENCE") {
+    sendNotification("Зујалката е стишена на 5 минути.\nЛентата трепка додека трае опасноста.", 3);
   } else if (line.startsWith("CLIMATE:")) {
     int comma = line.indexOf(',');
     if (comma > 0) {
@@ -288,6 +311,13 @@ void handleMegaLine(const String& line) {
     lastTemp = line.substring(4).toFloat();
     sendNotification(String("Висока температура: ") + String(lastTemp, 1) +
                      " °C!\nПровери го домот.", 5);
+  } else if (line.startsWith("GASLVL:")) {
+    lastGas = line.substring(7).toInt();
+    gasDanger = line.endsWith(",1");
+  } else if (line.startsWith("GAS:")) {
+    lastGas = line.substring(4).toInt();
+    gasDanger = true;
+    sendNotification(String("Детектиран гас или чад!\nВредност: ") + lastGas + "\nПровери го домот.", 5);
   }
 }
 
@@ -330,5 +360,11 @@ void loop() {
     lastSync = millis();
     mega.println(away ? "AWAY" : "HOME");
     sendGuestSync();
+  }
+
+  if (guestPin.length() > 0 && !guestEntered && millis() - guestCreated > GUEST_VALID_MS) {
+    guestPin = "";
+    sendGuestSync();
+    sendNotification("Шифрата за гостин истече и е избришана.", 3);
   }
 }
