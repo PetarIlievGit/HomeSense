@@ -8,15 +8,19 @@ const uint8_t PIR_PIN = 4;
 const uint8_t BUZZER_PIN = 5;
 const uint8_t LED_PIN = 6;
 const uint8_t LED_COUNT = 10;
-const unsigned long COOLDOWN_MS = 30000;
+const uint8_t MQ2_PIN = A0;
 const unsigned long ALARM_MS = 30000;
 const unsigned long EXIT_DELAY_MS = 15000;
+const unsigned long ENTRY_DELAY_MS = 15000;
+const unsigned long SILENCE_MS = 300000;
 const unsigned long SYNC_IGNORE_MS = 15000;
 const unsigned long CLIMATE_SEND_MS = 30000;
 const unsigned long HOT_ALERT_MS = 60000;
-const unsigned long RING_SHOW_MS = 15000;
 const float HOT_LIMIT = 35.0;
-const char* PIN_CODE = ALARM_PIN;
+const int GAS_RISE = 100;
+const unsigned long GAS_WARMUP_MS = 120000;
+const unsigned long GAS_ALERT_MS = 60000;
+const unsigned long GAS_SEND_MS = 30000;
 
 const byte ROWS = 4;
 const byte COLS = 4;
@@ -34,20 +38,26 @@ DHT dht(DHT_PIN, DHT11);
 Adafruit_NeoPixel strip(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
 
 bool away = false;
-bool lastPir = false;
-bool sentOnce = false;
 bool alarmActive = false;
 bool exitDelay = false;
+bool entryDelay = false;
+bool codeAlarm = false;
 bool heatAlarm = false;
 bool hotSentOnce = false;
+bool gasAlarm = false;
+bool gasSentOnce = false;
+float gasBase = -1;
 bool localChanged = false;
-unsigned long lastSent = 0;
 unsigned long lastPrint = 0;
 unsigned long alarmStart = 0;
 unsigned long armedAt = 0;
+unsigned long entryStart = 0;
+unsigned long silenceUntil = 0;
 unsigned long lastLocalChange = 0;
 unsigned long lastClimateSend = 0;
 unsigned long lastHotAlert = 0;
+unsigned long lastGasAlert = 0;
+unsigned long lastGasSend = 0;
 unsigned long ringUntil = 0;
 String entered = "";
 String guestPin = "";
@@ -68,7 +78,11 @@ void showColor(uint8_t r, uint8_t g, uint8_t b) {
 
 void setAway(bool value, bool fromKeypad) {
   away = value;
-  if (!away) alarmActive = false;
+  if (!away) {
+    alarmActive = false;
+    entryDelay = false;
+    codeAlarm = false;
+  }
   exitDelay = away && fromKeypad;
   if (exitDelay) armedAt = millis();
 }
@@ -78,7 +92,7 @@ void readNodeMcu() {
   String line = Serial1.readStringUntil('\n');
   line.trim();
   if (line == "RING") {
-    ringUntil = millis() + RING_SHOW_MS;
+    ringUntil = millis() + 15000;
     Serial.println("Nekoj dzvoni na vratata!");
     beep(250);
     delay(120);
@@ -114,6 +128,11 @@ void handleKeypad() {
   bool wantAway = key == 'A';
   if (entered == PIN_CODE) {
     wrongCount = 0;
+    if (!wantAway && (heatAlarm || gasAlarm)) {
+      silenceUntil = millis() + SILENCE_MS;
+      Serial1.println("SILENCE");
+      Serial.println("Zujalkata e stisena na 5 minuti");
+    }
     setAway(wantAway, true);
     lastLocalChange = millis();
     localChanged = true;
@@ -128,10 +147,10 @@ void handleKeypad() {
     if (wantAway) {
       Serial1.println("GUEST_AWAY");
       guestPin = "";
-      Serial.println("Gostin: OTSUTEN, sifrata e izbrisana");
+      Serial.println("Gost: OTSUTEN, sifrata e izbrisana");
     } else {
       Serial1.println("GUEST_HOME");
-      Serial.println("Gostin: DOMA");
+      Serial.println("Gost: DOMA");
     }
     beep(400);
   } else {
@@ -144,6 +163,14 @@ void handleKeypad() {
     if (wrongCount >= 3) {
       Serial1.println("BADCODE");
       wrongCount = 0;
+      if (away) {
+        entryDelay = false;
+        exitDelay = false;
+        alarmActive = true;
+        codeAlarm = true;
+        alarmStart = millis();
+        Serial.println(">>> 3 pogresni sifri, alarmot e vklucen");
+      }
     }
   }
   entered = "";
@@ -174,6 +201,35 @@ void checkClimate(float t, float h) {
   }
 }
 
+void checkGas(int gas) {
+  if (millis() < GAS_WARMUP_MS) return;
+  if (gasBase < 0) gasBase = gas;
+  if (!gasAlarm && gas < gasBase + GAS_RISE / 2) {
+    gasBase = gasBase * 0.95 + gas * 0.05;
+  }
+  int limit = gasBase + GAS_RISE;
+
+  if (gas > limit) {
+    gasAlarm = true;
+    if (!gasSentOnce || millis() - lastGasAlert > GAS_ALERT_MS) {
+      Serial1.print("GAS:");
+      Serial1.println(gas);
+      Serial.println(">>> Gas detektiran, prateno do NodeMCU");
+      lastGasAlert = millis();
+      gasSentOnce = true;
+    }
+  } else if (gas < limit - 20) {
+    gasAlarm = false;
+  }
+
+  if (millis() - lastGasSend > GAS_SEND_MS) {
+    lastGasSend = millis();
+    Serial1.print("GASLVL:");
+    Serial1.print(gas);
+    Serial1.println(gasAlarm ? ",1" : ",0");
+  }
+}
+
 void updateLeds() {
   static uint8_t lastState = 255;
   static bool blinkOn = false;
@@ -181,8 +237,9 @@ void updateLeds() {
   static unsigned long lastRefresh = 0;
 
   uint8_t state;
-  if (alarmActive || heatAlarm) state = 2;
+  if (alarmActive || heatAlarm || gasAlarm) state = 2;
   else if (millis() < ringUntil) state = 4;
+  else if (entryDelay) state = 5;
   else if (exitDelay) state = 3;
   else state = away ? 1 : 0;
 
@@ -198,6 +255,8 @@ void updateLeds() {
         showColor(0, 0, 0);
       } else if (state == 4) {
         showColor(0, 0, 255);
+      } else if (state == 5) {
+        showColor(255, 160, 0);
       } else {
         showColor(160, 0, 255);
       }
@@ -212,7 +271,6 @@ void updateLeds() {
   if (away) showColor(255, 0, 0);
   else showColor(0, 255, 0);
 }
-
 void setup() {
   Serial.begin(9600);
   Serial1.begin(9600);
@@ -241,24 +299,30 @@ void loop() {
   bool armed = away && !exitDelay;
 
   bool pir = digitalRead(PIR_PIN) == HIGH;
-  digitalWrite(BUZZER_PIN, ((pir && armed) || heatAlarm) ? HIGH : LOW);
 
-  if (pir && armed && !alarmActive) {
-    alarmActive = true;
-    alarmStart = millis();
+  if (pir && armed && !alarmActive && !entryDelay) {
+    entryDelay = true;
+    entryStart = millis();
+    Serial.println("Dvizenje, imas 15 sekundi za sifra");
+  }
+  if (entryDelay && millis() - entryStart > ENTRY_DELAY_MS) {
+    entryDelay = false;
+    if (away) {
+      alarmActive = true;
+      alarmStart = millis();
+      Serial1.println("MOTION");
+      Serial.println(">>> Prateno do NodeMCU: MOTION");
+    }
   }
   if (alarmActive && millis() - alarmStart > ALARM_MS) {
     alarmActive = false;
+    codeAlarm = false;
   }
 
-  bool cooldownOver = !sentOnce || millis() - lastSent > COOLDOWN_MS;
-  if (pir && !lastPir && cooldownOver && !exitDelay) {
-    Serial1.println("MOTION");
-    Serial.println(">>> Prateno do NodeMCU: MOTION");
-    lastSent = millis();
-    sentOnce = true;
-  }
-  lastPir = pir;
+  bool silenced = millis() < silenceUntil;
+  bool hazard = (heatAlarm || gasAlarm) && !silenced;
+  bool entryBeep = entryDelay && (millis() - entryStart) % 1000 < 80;
+  digitalWrite(BUZZER_PIN, ((alarmActive && (pir || codeAlarm)) || hazard || entryBeep) ? HIGH : LOW);
 
   updateLeds();
 
@@ -266,14 +330,23 @@ void loop() {
     lastPrint = millis();
     float t = dht.readTemperature();
     float h = dht.readHumidity();
+    int gas = analogRead(MQ2_PIN);
     checkClimate(t, h);
+    checkGas(gas);
     Serial.print("Temp: ");
     Serial.print(t, 1);
     Serial.print(" C   Vlaz: ");
     Serial.print(h, 0);
     Serial.print(" %   PIR: ");
     Serial.print(pir ? 1 : 0);
+    Serial.print("   Gas: ");
+    Serial.print(gas);
+    if (gasBase >= 0) {
+      Serial.print(" (prag ");
+      Serial.print((int)(gasBase + GAS_RISE));
+      Serial.print(")");
+    }
     Serial.print("   Rezim: ");
-    Serial.println(away ? (exitDelay ? "OTSUTEN (izleguvanje)" : "OTSUTEN") : "DOMA");
+    Serial.println(away ? (exitDelay ? "OTSUTEN (izleguvanje)" : (entryDelay ? "OTSUTEN (vlez)" : "OTSUTEN")) : "DOMA");
   }
 }
